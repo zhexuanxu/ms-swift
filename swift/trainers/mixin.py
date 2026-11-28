@@ -441,6 +441,65 @@ class SwiftMixin:
                     copy_files_by_pattern(
                         self.model.model_dir, output_dir, '*.json', exclude_patterns=['model.safetensors.index.json'])
 
+    def _finalize_saved_config(self, output_dir: str, state_dict=None) -> None:
+        """Keep saved full HF checkpoints compatible with SGLang / Megatron inference.
+
+        1. Restore `use_cache` that `_prepare_gradient_checkpointing` forced to False.
+        2. If `mtp_num_hidden_layers > 0` in config.json (e.g. Qwen3.5) but no `mtp.*`
+           weights exist in the saved checkpoint, set `mtp_num_hidden_layers = 0` so
+           downstream loaders do not expect missing MTP tensors.
+        """
+        config_path = os.path.join(output_dir, 'config.json')
+        if not os.path.exists(config_path):
+            return
+        with open(config_path, 'r', encoding='utf-8') as f:
+            cfg = json.load(f)
+
+        modified = False
+        origin_use_cache = getattr(self.model, '_origin_use_cache', None)
+        if origin_use_cache is None:
+            origin_use_cache = getattr(unwrap_model(self.model), '_origin_use_cache', None)
+        if origin_use_cache is True:
+            if cfg.get('use_cache') is False:
+                cfg['use_cache'] = True
+                modified = True
+            text_cfg = cfg.get('text_config')
+            if isinstance(text_cfg, dict) and text_cfg.get('use_cache') is False:
+                text_cfg['use_cache'] = True
+                modified = True
+
+        def _has_mtp_weights() -> bool:
+            if isinstance(state_dict, dict) and state_dict:
+                return any(k.startswith('mtp.') or '.mtp.' in k for k in state_dict)
+            index_path = os.path.join(output_dir, 'model.safetensors.index.json')
+            if os.path.exists(index_path):
+                with open(index_path, 'r', encoding='utf-8') as f:
+                    weight_map = json.load(f).get('weight_map') or {}
+                return any(k.startswith('mtp.') or '.mtp.' in k for k in weight_map)
+            single_st = os.path.join(output_dir, 'model.safetensors')
+            if os.path.exists(single_st):
+                with safetensors.safe_open(single_st, framework='pt') as f:
+                    return any(k.startswith('mtp.') or '.mtp.' in k for k in f.keys())
+            return True  # unknown format; avoid mutating blindly
+
+        text_cfg = cfg.get('text_config')
+        has_mtp_cfg = (
+            (isinstance(text_cfg, dict) and (text_cfg.get('mtp_num_hidden_layers') or 0) > 0)
+            or (cfg.get('mtp_num_hidden_layers') or 0) > 0
+        )
+        if has_mtp_cfg and not _has_mtp_weights():
+            if isinstance(text_cfg, dict) and (text_cfg.get('mtp_num_hidden_layers') or 0) > 0:
+                text_cfg['mtp_num_hidden_layers'] = 0
+                modified = True
+            if (cfg.get('mtp_num_hidden_layers') or 0) > 0:
+                cfg['mtp_num_hidden_layers'] = 0
+                modified = True
+
+        if modified:
+            with open(config_path, 'w', encoding='utf-8') as f:
+                json.dump(cfg, f, indent=2, ensure_ascii=False)
+                f.write('\n')
+
     def _save(self, output_dir: Optional[str] = None, state_dict=None):
         """Compatible with swift and peft"""
         # If we are executing this function, we are the process zero, so we don't check for that.
@@ -462,6 +521,7 @@ class SwiftMixin:
         is_adapter = isinstance(self.model, (SwiftModel, PeftModel))
         # tokenizer
         if not is_adapter:
+            self._finalize_saved_config(output_dir, state_dict)
             additional_saved_files = self.model_meta.additional_saved_files
             save_checkpoint(
                 None,
@@ -1020,6 +1080,12 @@ class SwiftMixin:
 
     def _prepare_gradient_checkpointing(self, model) -> None:
         args = self.args
+        text_cfg = getattr(model.config, 'text_config', None)
+        origin_use_cache = getattr(text_cfg, 'use_cache', None) if text_cfg is not None else None
+        if origin_use_cache is None:
+            origin_use_cache = getattr(model.config, 'use_cache', None)
+        if origin_use_cache is not None and not hasattr(model, '_origin_use_cache'):
+            model._origin_use_cache = origin_use_cache
         HfConfigFactory.set_config_attr(model.config, 'use_cache', False)
         if args.gradient_checkpointing or args.vit_gradient_checkpointing:
             dynamic_gradient_checkpointing(model, args.vit_gradient_checkpointing)

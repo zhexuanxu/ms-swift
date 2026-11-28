@@ -1751,6 +1751,7 @@ register_model(
         Qwen3_5Loader,
         model_arch=ModelArch.qwen2_vl,
         architectures=['Qwen3_5ForConditionalGeneration'],
+        additional_saved_files=['chat_template.jinja', 'video_preprocessor_config.json'],
         requires=['transformers>=5.2.0', 'qwen_vl_utils>=0.0.14', 'decord'],
         tags=['vision', 'video']))
 

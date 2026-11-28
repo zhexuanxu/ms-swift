@@ -89,6 +89,7 @@ class LossScale:
         res_loss_scale = []
         i = 0
         last_user_round = get_last_user_round(messages)
+        last_response_loss = None
         for context, context_type in zip(context_list, context_types):
             is_last_round = 2 * i >= last_user_round
             query, loss, loss_scale = None, None, None
@@ -98,7 +99,15 @@ class LossScale:
                 loss = messages[2 * i + 1].get('loss')
                 loss_scale = messages[2 * i + 1].get('loss_scale')
                 assert context == messages[2 * i + 1]['content']
+                if isinstance(loss, list):
+                    last_response_loss = False if (len(loss) > 0 and loss[-1] is False) else None
+                elif loss is False:
+                    last_response_loss = False
+                else:
+                    last_response_loss = None
                 i += 1
+            elif context_type == ContextType.SUFFIX and last_response_loss is False:
+                loss = False
             if not isinstance(context, list) or (len(context) > 0 and isinstance(context[0], int)):
                 context = [context]
             for j in range(len(context)):

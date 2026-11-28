@@ -375,10 +375,12 @@ class Template(ProcessorMixin):
                 pre_message = messages[i_start - 1] if i_start > 0 else None
                 tool_content = agent_template._add_tool_call_prefix(tool_content, pre_message)
                 merged_message = {'role': 'assistant', 'content': tool_content}
-                # Preserve loss/loss_scale fields from the first tool_call message.
+                # Preserve non-None loss/loss_scale fields from tool_call messages.
+                # Arrow-backed datasets pad optional dict keys with None across rows,
+                # so a leading None must not shadow an explicit False/float on later calls.
                 for msg in tool_call_msgs:
                     for key in ['loss', 'loss_scale']:
-                        if key in msg and key not in merged_message:
+                        if msg.get(key) is not None and merged_message.get(key) is None:
                             merged_message[key] = msg[key]
                 messages[i_start:i + 1] = [merged_message]
                 i = i_start + 1
@@ -897,9 +899,16 @@ class Template(ProcessorMixin):
         if 'labels' in inputs:
             labels = inputs['labels']
             outputs.loss = outputs.loss.to(labels.device)
-            # fix https://github.com/huggingface/transformers/issues/34263
-            if num_items_in_batch is not None:
-                outputs.loss = outputs.loss * ((labels[:, 1:] != -100).sum() / num_items_in_batch)
+            valid_tokens = (labels[:, 1:] != -100).sum()
+            if valid_tokens == 0:
+                logits = outputs.get('logits') if isinstance(outputs, dict) else getattr(outputs, 'logits', None)
+                if logits is not None:
+                    outputs.loss = (logits.sum() * 0.0).to(labels.device)
+                else:
+                    outputs.loss = outputs.loss.nan_to_num(0.0) * 0.0
+            elif num_items_in_batch is not None:
+                # fix https://github.com/huggingface/transformers/issues/34263
+                outputs.loss = outputs.loss * (valid_tokens / num_items_in_batch)
         return outputs
 
     def skip_stop_tokens(self, generate_ids: List[int], is_finished: bool = True) -> List[int]:
@@ -1317,10 +1326,24 @@ class Template(ProcessorMixin):
         return system
 
     @staticmethod
-    def _get_last_user_index(messages) -> int:
+    def _is_tool_response_user_message(message: Dict[str, Any]) -> bool:
+        content = message.get('content')
+        if not isinstance(content, str):
+            return False
+        stripped = content.strip()
+        return stripped.startswith('<tool_response>') and stripped.endswith('</tool_response>')
+
+    @classmethod
+    def _get_last_user_index(cls, messages) -> int:
         for i in range(len(messages) - 1, -1, -1):
             message = messages[i]
-            if message['role'] == 'user' or (message['role'] == 'tool' and message.get('_tool_user_followup')):
+            if message['role'] == 'user':
+                if cls._is_tool_response_user_message(message):
+                    continue
+                return i
+            if (message['role'] == 'tool'
+                    and message.get('_tool_user_followup')
+                    and message.get('_tool_user_followup_is_user_query', True)):
                 return i
         return -1
 
@@ -1423,10 +1446,15 @@ class Template(ProcessorMixin):
                     else:
                         merged = agent._format_tool_user_followup(messages[i_start:i + 1], messages[i + 1:user_end])
                     if merged is not None:
+                        followup_users = messages[i + 1:user_end]
+                        has_real_user_query = any(
+                            not self._is_tool_response_user_message(m) for m in followup_users
+                        )
                         query_message = {
                             **messages[user_end - 1], 'role': 'tool',
                             'content': merged,
-                            '_tool_user_followup': True
+                            '_tool_user_followup': True,
+                            '_tool_user_followup_is_user_query': has_real_user_query,
                         }
                         i = user_end - 1
                 messages[i_start:i + 1] = [query_message]

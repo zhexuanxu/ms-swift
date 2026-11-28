@@ -24,7 +24,7 @@ from ..register import register_template
 from ..template_inputs import StdTemplateInputs
 from ..template_meta import TemplateMeta
 from ..utils import Context, Word, findall, get_last_user_round
-from ..vision_utils import load_audio, load_batch, load_video_ovis2, load_video_ovis2_5
+from ..vision_utils import load_audio, load_batch, load_image, load_video_ovis2, load_video_ovis2_5
 from .llama import Llama3TemplateMeta
 from .utils import DEFAULT_SYSTEM, ChatmlTemplateMeta
 
@@ -335,6 +335,7 @@ class Qwen2VLTemplate(Template):
         super().init_env_args()
         self.transformers_version = version.parse(transformers.__version__)
         self.bbox_format = get_env_args('QWENVL_BBOX_FORMAT', str, 'legacy')
+        self.use_hf_image_processor = get_env_args('SWIFT_USE_HF_IMAGE_PROCESSOR', bool, False)
         self.transformers_5_3 = self.transformers_version >= version.parse('5.3.0')
         self.transformers_5_9 = self.transformers_version >= version.parse('5.9.0')
 
@@ -361,7 +362,23 @@ class Qwen2VLTemplate(Template):
             # ref: https://github.com/modelscope/ms-swift/issues/8445
             inputs.mm_processor_kwargs['do_resize'] = False
         if media_type == 'image':
-            inputs.images[index] = fetch_image({'image': inputs.images[index], **inputs.chat_template_kwargs}, **kwargs)
+            if self.use_hf_image_processor and self.mode != 'vllm':
+                inputs.images[index] = load_image(inputs.images[index])
+            else:
+                image_ele = {'image': inputs.images[index], **inputs.chat_template_kwargs}
+                image_processor = getattr(self.processor, 'image_processor', None)
+                ip_size = getattr(image_processor, 'size', None) or {}
+                if ('min_pixels' not in image_ele and os.environ.get('MIN_PIXELS') is None
+                        and os.environ.get('IMAGE_MIN_TOKEN_NUM') is None):
+                    ip_min = getattr(image_processor, 'min_pixels', None) or ip_size.get('shortest_edge')
+                    if ip_min is not None:
+                        image_ele['min_pixels'] = ip_min
+                if ('max_pixels' not in image_ele and os.environ.get('MAX_PIXELS') is None
+                        and os.environ.get('IMAGE_MAX_TOKEN_NUM') is None):
+                    ip_max = getattr(image_processor, 'max_pixels', None) or ip_size.get('longest_edge')
+                    if ip_max is not None:
+                        image_ele['max_pixels'] = ip_max
+                inputs.images[index] = fetch_image(image_ele, **kwargs)
             if self.mode == 'lmdeploy':
                 return ['<|vision_start|>', [-100], '<|vision_end|>']
             else:
@@ -429,7 +446,10 @@ class Qwen2VLTemplate(Template):
             if mm_data:
                 if media_type == 'images':
                     media_token = self.image_token_id
-                    media_inputs = processor.image_processor(images=mm_data, return_tensors='pt', do_resize=False)
+                    media_inputs = processor.image_processor(
+                        images=mm_data,
+                        return_tensors='pt',
+                        do_resize=bool(self.use_hf_image_processor and self.mode != 'vllm'))
                     media_grid_thw = media_inputs['image_grid_thw']
                 else:
                     kwargs = {}
@@ -603,7 +623,10 @@ class Qwen3VLTemplate(Qwen2VLTemplate):
             if mm_data:
                 if media_type == 'images':
                     media_token = self.image_token_id
-                    media_inputs = processor.image_processor(images=mm_data, return_tensors='pt', do_resize=False)
+                    media_inputs = processor.image_processor(
+                        images=mm_data,
+                        return_tensors='pt',
+                        do_resize=bool(self.use_hf_image_processor and self.mode != 'vllm'))
                     media_grid_thw = media_inputs['image_grid_thw']
                 else:
                     split_token = self._tokenize('\n')[0]

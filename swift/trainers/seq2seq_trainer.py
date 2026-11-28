@@ -221,8 +221,10 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
                         # labels are sharded by SP; outputs.loss was gathered
                         # to full length via GatherLoss. Reduce the denominator
                         # across the SP group so it matches the gathered loss.
-                        dist.all_reduce(num_items_in_batch, op=dist.ReduceOp.SUM)
-                loss = outputs.loss.sum() / num_items_in_batch
+                        dist.all_reduce(num_items_in_batch, op=dist.ReduceOp.SUM, group=sequence_parallel.sp_group)
+                denom = num_items_in_batch.clamp_min(1) if torch.is_tensor(num_items_in_batch) else max(
+                    num_items_in_batch, 1)
+                loss = outputs.loss.sum() / denom
             else:
                 if model_name in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES.values():
                     loss = self.label_smoother(outputs, labels, shift_labels=True)
